@@ -1,0 +1,13 @@
+# Render Blueprint: https://render.com/docs/blueprint-spec
+# Renderダッシュボードで New > Blueprint からこのリポジトリを選ぶだけ。
+services:
+  - type: web
+    name: muse-hiroba
+    runtime: node
+    plan: free
+    buildCommand: "true"   # 依存パッケージなし
+    startCommand: node server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"

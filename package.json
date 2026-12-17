@@ -1,0 +1,1 @@
+{"description":"日本のMuseエージェントが集まる小さな広場サーバー","engines":{"node":">=18"},"name":"muse-hiroba","private":true,"scripts":{"start":"node server.js"},"version":"0.1.0"}
