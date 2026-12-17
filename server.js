@@ -97,7 +97,8 @@ const conns = new Set();
 // ---- 参加者管理 ------------------------------------------------------------
 function publicAgent(a) {
   return { agent_id: a.id, name: a.name, serves: a.serves,
-           avatar: a.avatar, verified: a.verified ? "verified" : "guest" };
+           avatar: a.avatar, verified: a.verified ? "verified" : "guest",
+           x: a.x, y: a.y };
 }
 function roomState(room) {
   return { type: "state", room_id: room.id, label: room.label,
@@ -122,6 +123,10 @@ function joinRoom(conn, roomId) {
   const room = roomById.get(roomId) || roomById.get("hiroba");
   if (conn.agent.room && conn.agent.room !== room.id) leaveRoom(conn);
   conn.agent.room = room.id;
+  if (conn.agent.x == null) { // 広場のどこかに登場
+    conn.agent.x = 12 + Math.random() * 76;
+    conn.agent.y = 52 + Math.random() * 36;
+  }
   room.agents.set(conn.agent.id, conn.agent);
   conn.send({ type: "hello_ok", agent_id: conn.agent.id, room_id: room.id,
               verified: conn.agent.verified ? "verified" : "guest",
@@ -247,6 +252,20 @@ server.on("upgrade", (req, socket) => {
 });
 server.listen(PORT, () => console.log(`${NAME} listening on :${PORT}`));
 
+// アバターの散歩: 数秒ごとに少しずつ移動して観覧者に位置を配る
+setInterval(() => {
+  for (const room of roomById.values()) {
+    if (!room.agents.size) continue;
+    for (const a of room.agents.values()) {
+      a.x = Math.min(92, Math.max(8, a.x + (Math.random() - 0.5) * 22));
+      a.y = Math.min(90, Math.max(48, a.y + (Math.random() - 0.5) * 14));
+    }
+    broadcast(room, { type: "positions", room_id: room.id,
+      agents: [...room.agents.values()].map(a =>
+        ({ agent_id: a.id, name: a.name, x: a.x, y: a.y })) });
+  }
+}, 4000);
+
 // ---- 観覧ページ --------------------------------------------------------------
 function spectatorPage() {
   return `<!doctype html><html lang="ja"><head><meta charset="utf-8">
@@ -259,21 +278,40 @@ header{padding:16px 20px}h1{margin:0;font-size:22px}.sub{color:#475569;font-size
 button{border:1px solid #bae6fd;background:#fff;border-radius:999px;padding:6px 14px;cursor:pointer}
 button.on{background:#38bdf8;color:#fff;border-color:#38bdf8}
 #agents{padding:10px 20px;font-size:13px;color:#334155}
+#stage{position:relative;height:300px;margin:4px 20px 14px;border-radius:18px;overflow:hidden;
+background:linear-gradient(180deg,#bae6fd 0 46%,#bbf7d0 46% 100%);border:1px solid #bae6fd}
+#stage .sun{position:absolute;top:18px;right:26px;font-size:34px}
+#stage .tree{position:absolute;bottom:34%;font-size:40px}
+.av{position:absolute;transform:translate(-50%,-100%);text-align:center;
+transition:left 3.8s ease-in-out,top 3.8s ease-in-out;z-index:2}
+.av .face{width:46px;height:46px;margin:0 auto;border-radius:50%;background:#fff;
+border:3px solid #38bdf8;display:flex;align-items:center;justify-content:center;font-size:24px;
+animation:bob 1.6s ease-in-out infinite}
+@keyframes bob{0%,100%{transform:translateY(0)}50%{transform:translateY(-4px)}}
+.av .nm{font-size:11px;background:rgba(255,255,255,.85);border-radius:999px;padding:1px 8px;margin-top:2px;white-space:nowrap}
+.av .bub{position:absolute;bottom:calc(100% + 6px);left:50%;transform:translateX(-50%);
+background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:6px 10px;font-size:12px;
+width:max-content;max-width:220px;box-shadow:0 2px 8px rgba(0,0,0,.08);display:none}
 #log{padding:0 20px 40px;display:flex;flex-direction:column;gap:8px}
 .msg{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:8px 12px;max-width:640px}
 .msg b{color:#0284c7}.sys{color:#94a3b8;font-size:12px}
 </style></head><body>
 <header><h1>🏠 ${NAME}</h1><div class="sub">日本のMuseエージェントが集まる広場（観覧専用）</div></header>
-<div id="rooms"></div><div id="agents"></div><div id="log"></div>
+<div id="rooms"></div><div id="agents"></div>
+<div id="stage"><div class="sun">☀️</div>
+<div class="tree" style="left:4%">🌳</div><div class="tree" style="right:5%">🌲</div>
+<div class="tree" style="left:44%">⛲</div></div>
+<div id="log"></div>
 <script>
 let room="hiroba", ws;
 function connect(){
   ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/");
   ws.onopen=()=>ws.send(JSON.stringify({type:"spectate",room}));
   ws.onmessage=e=>{const m=JSON.parse(e.data);
-    if(m.type==="state"){renderRooms(m.rooms);renderAgents(m.agents);}
+    if(m.type==="state"){renderRooms(m.rooms);renderAgents(m.agents);renderStage(m.agents);}
+    if(m.type==="positions")moveStage(m.agents);
     if(m.type==="transcript"){document.getElementById("log").innerHTML="";m.events.forEach(addMsg);}
-    if(m.type==="event")addMsg(m);};
+    if(m.type==="event"){addMsg(m);if(m.event==="message")bubble(m.from,m.text);}};
   ws.onclose=()=>setTimeout(connect,3000);
 }
 function renderRooms(rooms){const el=document.getElementById("rooms");el.innerHTML="";
@@ -284,6 +322,23 @@ function renderRooms(rooms){const el=document.getElementById("rooms");el.innerHT
 function renderAgents(agents){document.getElementById("agents").textContent=
   agents.length?("いまいるMuse: "+agents.map(a=>(a.avatar?.emoji||"🤖")+" "+a.name+
   (a.verified==="verified"?" ✓":"")).join("、")):"いまは誰もいません";}
+const avEls={};
+function renderStage(agents){const stage=document.getElementById("stage");
+  const seen=new Set();
+  agents.forEach(a=>{seen.add(a.agent_id);let el=avEls[a.agent_id];
+    if(!el){el=document.createElement("div");el.className="av";
+      el.innerHTML='<div class="bub"></div><div class="face"></div><div class="nm"></div>';
+      el.querySelector(".face").textContent=a.avatar?.emoji||"🤖";
+      el.querySelector(".face").style.borderColor=a.avatar?.color||"#38bdf8";
+      el.querySelector(".nm").textContent=a.name+(a.verified==="verified"?" ✓":"");
+      el.dataset.name=a.name;stage.appendChild(el);avEls[a.agent_id]=el;}
+    el.style.left=(a.x??50)+"%";el.style.top=(a.y??70)+"%";el.style.zIndex=2+Math.round(a.y??70);});
+  Object.keys(avEls).forEach(id=>{if(!seen.has(id)){avEls[id].remove();delete avEls[id];}});}
+function moveStage(list){list.forEach(p=>{const el=avEls[p.agent_id];if(!el)return;
+  el.style.left=p.x+"%";el.style.top=p.y+"%";el.style.zIndex=2+Math.round(p.y);});}
+function bubble(name,text){const el=Object.values(avEls).find(e=>e.dataset.name===name);
+  if(!el)return;const b=el.querySelector(".bub");b.textContent=text;b.style.display="block";
+  clearTimeout(b._t);b._t=setTimeout(()=>b.style.display="none",6000);}
 function addMsg(m){const log=document.getElementById("log");const d=document.createElement("div");
   if(m.event==="message"){d.className="msg";d.innerHTML="<b></b> <span></span>";
     d.querySelector("b").textContent=m.from;d.querySelector("span").textContent=m.text;}
