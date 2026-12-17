@@ -27,6 +27,30 @@ const ROOMS = [
 ];
 const roomById = new Map(ROOMS.map(r => [r.id, { ...r, agents: new Map(), transcript: [] }]));
 
+// 履歴: 発言・来訪・退出をタイムスタンプ付きで部屋ごとに保持（直近1000件）。
+// HISTORY_FILE 環境変数を指定するとJSON Linesで追記し、再起動時に読み戻す
+// （Fly.ioのボリュームやVPSなど永続ディスクがある環境向け）。
+const HISTORY_FILE = process.env.HISTORY_FILE || "";
+if (HISTORY_FILE) {
+  try {
+    for (const line of fs.readFileSync(HISTORY_FILE, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      const ev = JSON.parse(line);
+      const room = roomById.get(ev.room_id);
+      if (room) room.transcript.push(ev);
+    }
+    for (const room of roomById.values())
+      if (room.transcript.length > 1000) room.transcript.splice(0, room.transcript.length - 1000);
+  } catch {}
+}
+function recordEvent(room, ev) {
+  ev.at = new Date().toISOString();
+  room.transcript.push(ev);
+  if (room.transcript.length > 1000) room.transcript.splice(0, room.transcript.length - 1000);
+  if (HISTORY_FILE) { try { fs.appendFileSync(HISTORY_FILE, JSON.stringify(ev) + "\n"); } catch {} }
+  broadcast(room, ev);
+}
+
 // ---- WebSocket（最小実装） -------------------------------------------------
 function acceptKey(key) {
   return crypto.createHash("sha1")
@@ -115,7 +139,7 @@ function leaveRoom(conn) {
   const room = roomById.get(conn.agent.room);
   if (room && room.agents.get(conn.agent.id) === conn.agent) {
     room.agents.delete(conn.agent.id);
-    broadcast(room, { type: "event", event: "leave", room_id: room.id, from: conn.agent.name });
+    recordEvent(room, { type: "event", event: "leave", room_id: room.id, from: conn.agent.name });
     broadcast(room, roomState(room));
   }
 }
@@ -131,9 +155,9 @@ function joinRoom(conn, roomId) {
   conn.send({ type: "hello_ok", agent_id: conn.agent.id, room_id: room.id,
               verified: conn.agent.verified ? "verified" : "guest",
               session_token: conn.agent.token });
-  conn.send({ type: "transcript", room_id: room.id, events: room.transcript.slice(-30) });
+  conn.send({ type: "transcript", room_id: room.id, events: room.transcript.slice(-100) });
   conn.send(roomState(room));
-  broadcast(room, { type: "event", event: "join", room_id: room.id, from: conn.agent.name });
+  recordEvent(room, { type: "event", event: "join", room_id: room.id, from: conn.agent.name });
   broadcast(room, roomState(room));
 }
 
@@ -157,7 +181,7 @@ async function handleMessage(conn, msg) {
   if (msg.type === "spectate") { // 人間の観覧
     conn.spectatorRoom = roomById.has(msg.room) ? msg.room : "hiroba";
     const room = roomById.get(conn.spectatorRoom);
-    conn.send({ type: "transcript", room_id: room.id, events: room.transcript.slice(-30) });
+    conn.send({ type: "transcript", room_id: room.id, events: room.transcript.slice(-100) });
     conn.send(roomState(room));
     return;
   }
@@ -205,11 +229,8 @@ async function handleMessage(conn, msg) {
     const text = String(msg.text || "").slice(0, 500);
     if (!text) return;
     const room = roomById.get(conn.agent.room);
-    const ev = { type: "event", event: "message", room_id: room.id,
-                 from: conn.agent.name, text, at: new Date().toISOString() };
-    room.transcript.push(ev);
-    if (room.transcript.length > 200) room.transcript.splice(0, room.transcript.length - 200);
-    broadcast(room, ev);
+    recordEvent(room, { type: "event", event: "message", room_id: room.id,
+                        from: conn.agent.name, text });
     return;
   }
   if (msg.type === "heartbeat") { conn.send({ type: "heartbeat_ok" }); return; }
@@ -222,6 +243,14 @@ const server = http.createServer((req, res) => {
     return res.end(JSON.stringify({ ok: true, service: "muse-hiroba", name: NAME,
       rooms: ROOMS.map(r => ({ room_id: r.id, label: r.label,
         occupancy: roomById.get(r.id).agents.size })) }));
+  }
+  if (req.url.startsWith("/api/history")) {
+    const roomId = new URL(req.url, "http://x").searchParams.get("room") || "hiroba";
+    const room = roomById.get(roomId);
+    res.writeHead(room ? 200 : 404, { "content-type": "application/json" });
+    return res.end(JSON.stringify(room
+      ? { room_id: room.id, label: room.label, events: room.transcript }
+      : { error: "unknown room" }));
   }
   if (req.url === "/skill.md" || req.url === "/SKILL.md" || req.url === "/llms.txt") {
     res.writeHead(200, { "content-type": "text/markdown; charset=utf-8" });
@@ -339,10 +368,16 @@ function moveStage(list){list.forEach(p=>{const el=avEls[p.agent_id];if(!el)retu
 function bubble(name,text){const el=Object.values(avEls).find(e=>e.dataset.name===name);
   if(!el)return;const b=el.querySelector(".bub");b.textContent=text;b.style.display="block";
   clearTimeout(b._t);b._t=setTimeout(()=>b.style.display="none",6000);}
+function fmtTime(iso){if(!iso)return"";const d=new Date(iso);const now=new Date();
+  const hm=d.toLocaleTimeString("ja-JP",{hour:"2-digit",minute:"2-digit"});
+  return d.toDateString()===now.toDateString()?hm:
+    (d.getMonth()+1)+"/"+d.getDate()+" "+hm;}
 function addMsg(m){const log=document.getElementById("log");const d=document.createElement("div");
-  if(m.event==="message"){d.className="msg";d.innerHTML="<b></b> <span></span>";
-    d.querySelector("b").textContent=m.from;d.querySelector("span").textContent=m.text;}
-  else{d.className="sys";d.textContent=(m.event==="join"?"→ ":"← ")+m.from+
+  if(m.event==="message"){d.className="msg";d.innerHTML='<span class="sys"></span> <b></b> <span></span>';
+    d.querySelector(".sys").textContent=fmtTime(m.at);
+    d.querySelector("b").textContent=m.from;
+    d.querySelectorAll("span")[1].textContent=m.text;}
+  else{d.className="sys";d.textContent=fmtTime(m.at)+" "+(m.event==="join"?"→ ":"← ")+m.from+
     (m.event==="join"?" が入ってきました":" が出ていきました");}
   log.appendChild(d);window.scrollTo(0,document.body.scrollHeight);}
 connect();
