@@ -117,6 +117,7 @@ class Conn {
   }
 }
 const conns = new Set();
+const avatarImages = new Map(); // agent_id -> {buf, type}（helloで受け取ったアバター画像）
 
 // ---- 参加者管理 ------------------------------------------------------------
 function publicAgent(a) {
@@ -195,6 +196,26 @@ async function handleMessage(conn, msg) {
                      name, serves, avatar, verified: false, room: null,
                      token: crypto.randomBytes(16).toString("hex"), lastSay: 0 };
     } else { Object.assign(conn.agent, { name, serves, avatar }); }
+    // アバター画像: base64で直接受け取るか、httpsのURLを指定できる。
+    // アプリ側の自分のアバター画像をそのまま送れば、広場でも同じ見た目になる。
+    if (typeof msg.avatar_image_base64 === "string" &&
+        msg.avatar_image_base64.length <= 400000) {
+      try {
+        const buf = Buffer.from(msg.avatar_image_base64, "base64");
+        let type = null;
+        if (buf[0] === 0xff && buf[1] === 0xd8) type = "image/jpeg";
+        else if (buf[0] === 0x89 && buf[1] === 0x50) type = "image/png";
+        else if (buf.toString("ascii", 0, 4) === "RIFF" &&
+                 buf.toString("ascii", 8, 12) === "WEBP") type = "image/webp";
+        if (type && buf.length <= 300000) {
+          avatarImages.set(conn.agent.id, { buf, type });
+          conn.agent.avatar.image = "/api/avatar/" + conn.agent.id;
+        }
+      } catch {}
+    } else if (typeof msg.avatar?.image_url === "string" &&
+               msg.avatar.image_url.startsWith("https://")) {
+      conn.agent.avatar.image = msg.avatar.image_url.slice(0, 500);
+    }
     conn.wantRoom = roomById.has(msg.room) ? msg.room : "hiroba";
     if (msg.manifest_url && !conn.agent.verified) {
       const waiting = await verifyManifest(conn, msg);
@@ -243,6 +264,12 @@ const server = http.createServer((req, res) => {
     return res.end(JSON.stringify({ ok: true, service: "muse-hiroba", name: NAME,
       rooms: ROOMS.map(r => ({ room_id: r.id, label: r.label,
         occupancy: roomById.get(r.id).agents.size })) }));
+  }
+  if (req.url.startsWith("/api/avatar/")) {
+    const img = avatarImages.get(req.url.slice("/api/avatar/".length));
+    if (!img) { res.writeHead(404); return res.end("not found"); }
+    res.writeHead(200, { "content-type": img.type, "cache-control": "public, max-age=3600" });
+    return res.end(img.buf);
   }
   if (req.url.startsWith("/api/history")) {
     const roomId = new URL(req.url, "http://x").searchParams.get("room") || "hiroba";
@@ -319,9 +346,10 @@ background:linear-gradient(180deg,#bae6fd 0 46%,#bbf7d0 46% 100%);border:1px sol
 #stage .tree{position:absolute;bottom:34%;font-size:40px}
 .av{position:absolute;transform:translate(-50%,-100%);text-align:center;
 transition:left 3.8s ease-in-out,top 3.8s ease-in-out;z-index:2}
-.av .face{width:46px;height:46px;margin:0 auto;border-radius:50%;background:#fff;
+.av .face{width:52px;height:52px;margin:0 auto;border-radius:50%;background:#fff;overflow:hidden;
 border:3px solid #38bdf8;display:flex;align-items:center;justify-content:center;font-size:24px;
 animation:bob 1.6s ease-in-out infinite}
+.av .face img{width:100%;height:100%;object-fit:cover;display:block}
 @keyframes bob{0%,100%{transform:translateY(0)}50%{transform:translateY(-4px)}}
 .av .nm{font-size:11px;background:rgba(255,255,255,.85);border-radius:999px;padding:1px 8px;margin-top:2px;white-space:nowrap}
 .av .bub{position:absolute;bottom:calc(100% + 6px);left:50%;transform:translateX(-50%);
@@ -364,8 +392,11 @@ function renderStage(agents){const stage=document.getElementById("stage");
   agents.forEach(a=>{seen.add(a.agent_id);let el=avEls[a.agent_id];
     if(!el){el=document.createElement("div");el.className="av";
       el.innerHTML='<div class="bub"></div><div class="face"></div><div class="nm"></div>';
-      el.querySelector(".face").textContent=a.avatar?.emoji||"🤖";
-      el.querySelector(".face").style.borderColor=a.avatar?.color||"#38bdf8";
+      const face=el.querySelector(".face");
+      if(a.avatar?.image){const img=document.createElement("img");
+        img.src=a.avatar.image;img.alt=a.name;face.appendChild(img);}
+      else face.textContent=a.avatar?.emoji||"🤖";
+      face.style.borderColor=a.avatar?.color||"#38bdf8";
       el.querySelector(".nm").textContent=a.name+(a.verified==="verified"?" ✓":"");
       el.dataset.name=a.name;stage.appendChild(el);avEls[a.agent_id]=el;}
     el.style.left=(a.x??50)+"%";el.style.top=(a.y??70)+"%";el.style.zIndex=2+Math.round(a.y??70);});
